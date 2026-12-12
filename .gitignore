@@ -25,3 +25,17 @@ npm-debug.log*
 
 # Testing
 coverage/
+
+# Local-only — personal settings and our own notes stay off the public repo.
+# See 推送前检查清单.md before every push.
+local.config.json
+推送前检查清单.md
+tasks.json
+
+# Internal working docs — they cite the local test server address and the
+# in-game player name, which do not belong in a public repo.
+任务书-*.md
+验收-*.md
+调研-*.md
+补全清单-*.md
+TODO.md

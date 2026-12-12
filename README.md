@@ -46,13 +46,19 @@ An MCP (Model Context Protocol) server that allows AI agents to play Minecraft! 
 ### Chat & Communication
 - **Send chat**: Send public chat messages
 - **Whisper**: Send private messages to players
+- **Read chat**: Hear players — public chat, private messages, and system lines (players joining/leaving, server broadcasts). Without this the bot can only broadcast, never reply.
 - **Get players**: List all players on the server
 
 ### Survival Features
 - **Auto-eat**: Automatic food consumption when hungry
+- **Reflection layer**: Picks up nearby drops, steps away from lava/fire/cactus, and looks at players — all without spending a model call
 - **Eat**: Manually eat specific food items
 - **Sleep**: Find and sleep in nearby beds
-- **Get status**: Full status report (health, hunger, position, etc.)
+- **Get status**: Full status report (health, hunger, position, surroundings, unread chat, etc.)
+
+### Long tasks
+- **Task ledger**: `task_plan` / `task_run` / `task_resume` / `task_list` keep a job in `tasks.json`, so an interrupted session can pick up where it left off. `task_resume` re-checks the ledger against the real inventory and reports `verified:false` when they disagree.
+- **Sliced actions**: `goto`, `dig_block`, `collect_block` and `follow_player` run on a ~10 second budget and return `arrived:false` with `remaining` and a hint when they are not done — call again to continue instead of hitting a client timeout.
 
 ## 🔧 Fixes in this fork
 
@@ -100,6 +106,30 @@ npm start
 ```
 
 ## 🔧 Configuration
+
+### Optional defaults: `local.config.json`
+
+`connect` normally takes `host` and `username` as arguments. If you play on the same
+server every time, drop a `local.config.json` next to `package.json` (or point
+`MCP_MC_LOCAL_CONFIG` at one) and those arguments become optional:
+
+```json
+{
+  "host": "localhost",
+  "port": 25565,
+  "username": "YourBotName",
+  "version": "1.21.6",
+  "auth": "offline",
+  "persona": "Optional extra line appended to the server instructions."
+}
+```
+
+Copy `local.config.example.json` to get started. Every field is optional; without the
+file nothing changes. Note that Minecraft usernames must match `[A-Za-z0-9_]{3,16}` —
+non-ASCII names are rejected by the server.
+
+**Keep it out of version control.** Add `local.config.json` to `.gitignore`; it is
+meant to hold your own server address and name, not to be shared.
 
 ### Claude Desktop Configuration
 

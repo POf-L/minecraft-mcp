@@ -1,0 +1,9 @@
+{
+  "_comment": "Copy to local.config.json (gitignored) and fill in. Every field is optional; with no file at all the server behaves normally and connect requires host+username.",
+  "host": "localhost",
+  "port": 25565,
+  "username": "YourBotName",
+  "version": "1.21.6",
+  "auth": "offline",
+  "persona": "Optional line appended to the server instructions, e.g. how you introduce yourself in chat."
+}
