@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { botManager, goals, withBudget, stopPathfinding, ACTION_BUDGET_MS, nearbySummary, markToolCall } from './utils/bot-manager.js';
 import { createTask, loadTasks, activeTask, updateProgress, clearFailures, recordFailure, resumeTask, listTasks, countInInventory, ResumeReport } from './utils/task-store.js';
 import { localConfig } from './utils/local-config.js';
+import { registerSwarmTools } from './utils/swarm.js';
 import { Vec3 } from 'vec3';
 
 import { createRequire } from 'module';
@@ -1383,6 +1384,392 @@ server.tool(
     return { content: [{ type: 'text', text: JSON.stringify(tasks, null, 2) }] };
   }
 );
+
+// ============================================================================
+// CREATIVE BUILDING TOOLS (added locally: creative_give / creative_place / survey_area)
+// ============================================================================
+
+const HOTBAR_START = 36;
+const sleepMs = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+function isSolidCell(b: any): boolean {
+  return !!b && b.boundingBox === 'block';
+}
+
+const NON_AIR_NAMES = new Set(['water', 'lava', 'fire', 'soul_fire', 'bubble_column']);
+
+function isAirLike(b: any): boolean {
+  if (!b) return true;
+  if (NON_AIR_NAMES.has(b.name)) return false;
+  if (b.boundingBox === 'block') return false;
+  // Doors / panes / fences have a non-block boundingBox but still occupy a cell.
+  if (b.name !== 'air' && b.name !== 'cave_air' && b.name !== 'void_air') {
+    const smallPlants = new Set([
+      'short_grass', 'tall_grass', 'grass', 'fern', 'large_fern', 'dead_bush', 'dandelion', 'poppy',
+      'blue_orchid', 'azure_bluet', 'oxeye_daisy', 'cornflower', 'lily_of_the_valley', 'torchflower',
+      'snow', 'vine', 'seagrass', 'tall_seagrass', 'sugar_cane', 'wheat', 'carrots', 'potatoes',
+    ]);
+    if (!smallPlants.has(b.name)) return false;
+  }
+  return true;
+}
+
+/** Voxel raycast (Amanatides & Woo). Returns the first solid block the ray enters, or null. */
+function raycastVoxel(bot: any, origin: Vec3, target: Vec3, maxDist: number): { pos: Vec3; block: any } | null {
+  const d = target.minus(origin);
+  const dist = d.norm();
+  if (dist > maxDist || dist < 1e-6) return null;
+  const dir = d.scaled(1 / dist);
+  let x = Math.floor(origin.x), y = Math.floor(origin.y), z = Math.floor(origin.z);
+  const stepX = dir.x > 0 ? 1 : -1, stepY = dir.y > 0 ? 1 : -1, stepZ = dir.z > 0 ? 1 : -1;
+  const tDeltaX = dir.x !== 0 ? Math.abs(1 / dir.x) : Infinity;
+  const tDeltaY = dir.y !== 0 ? Math.abs(1 / dir.y) : Infinity;
+  const tDeltaZ = dir.z !== 0 ? Math.abs(1 / dir.z) : Infinity;
+  let tMaxX = dir.x !== 0 ? Math.abs((stepX > 0 ? x + 1 : x) - origin.x) * tDeltaX : Infinity;
+  let tMaxY = dir.y !== 0 ? Math.abs((stepY > 0 ? y + 1 : y) - origin.y) * tDeltaY : Infinity;
+  let tMaxZ = dir.z !== 0 ? Math.abs((stepZ > 0 ? z + 1 : z) - origin.z) * tDeltaZ : Infinity;
+  for (let i = 0; i < 160; i++) {
+    let t: number;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      x += stepX; t = tMaxX; tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      y += stepY; t = tMaxY; tMaxY += tDeltaY;
+    } else {
+      z += stepZ; t = tMaxZ; tMaxZ += tDeltaZ;
+    }
+    if (t > dist + 1e-6) return null;
+    const b = bot.blockAt(new Vec3(x, y, z));
+    if (isSolidCell(b)) return { pos: new Vec3(x, y, z), block: b };
+  }
+  return null;
+}
+
+/** True when the player's bounding box (feet at `feet`) does not intersect solid / liquid cells. */
+function bodyFree(bot: any, feet: Vec3): boolean {
+  const minX = Math.floor(feet.x - 0.3 + 1e-6), maxX = Math.floor(feet.x + 0.3 - 1e-6);
+  const minZ = Math.floor(feet.z - 0.3 + 1e-6), maxZ = Math.floor(feet.z + 0.3 - 1e-6);
+  const minY = Math.floor(feet.y + 0.01), maxY = Math.floor(feet.y + 1.79);
+  for (let ix = minX; ix <= maxX; ix++) {
+    for (let iz = minZ; iz <= maxZ; iz++) {
+      for (let iy = minY; iy <= maxY; iy++) {
+        const b = bot.blockAt(new Vec3(ix, iy, iz));
+        if (!isAirLike(b)) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** True when the player's bounding box (feet at `feet`) overlaps the block cell `cell`. */
+function bodyOverlapsCell(feet: Vec3, cell: Vec3): boolean {
+  const ex = 0.3 - 1e-3, ey = 1.8 - 1e-3;
+  return (feet.x + ex > cell.x && feet.x - ex < cell.x + 1 &&
+    feet.y + ey > cell.y && feet.y < cell.y + 1 &&
+    feet.z + ex > cell.z && feet.z - ex < cell.z + 1);
+}
+
+/**
+ * Find a hover eye-position from which the bot can click the given face of `refBlock`
+ * (ray from eye to face centre hits that block first, within reach, body clear and
+ * not overlapping the target cell — the server refuses placements inside the hitbox).
+ */
+function findView(bot: any, refBlock: any, face: Vec3): Vec3 | null {
+  const ref: Vec3 = refBlock.position;
+  const T = ref.plus(face);
+  const F = ref.offset(0.5 + face.x * 0.5, 0.5 + face.y * 0.5, 0.5 + face.z * 0.5);
+  const eyes: Vec3[] = [];
+  if (face.y === 1) {
+    // look straight down at the top face of the block below the target
+    for (const up of [2.67, 2.2, 3.1, 1.95, 3.5]) eyes.push(new Vec3(T.x + 0.5, T.y + up, T.z + 0.5));
+    // diagonal views onto the top face (when the column above the target is already built)
+    for (const up of [2.3, 2.6, 2.0, 1.8, 3.0, 1.6]) {
+      for (const [ox, oz] of [[0.95, 0], [-0.95, 0], [0, 0.95], [0, -0.95], [0.8, 0.8], [0.8, -0.8], [-0.8, 0.8], [-0.8, -0.8]]) {
+        eyes.push(new Vec3(T.x + 0.5 + ox, T.y + up, T.z + 0.5 + oz));
+      }
+    }
+  } else if (face.y === -1) {
+    // hang below the block above: eye in the target column but body strictly below the target cell
+    for (const off of [-0.3, -0.6, -0.1, -0.9, -1.2, -1.6, -2.0]) eyes.push(new Vec3(T.x + 0.5, T.y + off, T.z + 0.5));
+  } else {
+    const dx = face.x, dz = face.z;
+    const dys = [-0.75, -0.9, -1.2, -1.6, -2.0, 0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1];
+    for (const k of [1.2, 1.0, 0.85, 1.5, 0.7, 1.8, 2.0, 0.6]) {
+      for (const dy of dys) eyes.push(new Vec3(F.x + dx * k, F.y + dy, F.z + dz * k));
+    }
+  }
+  for (const eye of eyes) {
+    if (eye.distanceTo(F) > 4.3) continue;
+    const feet = eye.offset(0, -1.62, 0);
+    if (bodyOverlapsCell(feet, T)) continue;
+    if (!bodyFree(bot, feet)) continue;
+    const hit = raycastVoxel(bot, eye, F, 4.3);
+    if (hit && hit.pos.equals(ref)) return eye;
+  }
+  return null;
+}
+
+/** Creative flight without the "same position hangs" bug of bot.creative.flyTo. */
+async function flyCreative(bot: any, dest: Vec3): Promise<void> {
+  bot.creative.startFlying();
+  const start: Vec3 = bot.entity.position.clone();
+  const dist = start.distanceTo(dest);
+  const steps = Math.max(1, Math.ceil(dist / 0.5));
+  for (let i = 1; i <= steps; i++) {
+    bot.physics.gravity = 0;
+    bot.entity.velocity = new Vec3(0, 0, 0);
+    bot.entity.position = start.plus(dest.minus(start).scaled(i / steps));
+    await sleepMs(50);
+  }
+  bot.physics.gravity = 0;
+  bot.entity.velocity = new Vec3(0, 0, 0);
+  bot.entity.position = dest.clone();
+  await sleepMs(120);
+}
+
+server.tool(
+  'survey_area',
+  'Scan columns of a rectangle and report the top solid block (y + name) per column — use it to find flat ground before building.',
+  {
+    x1: z.number().describe('min X (inclusive)'),
+    z1: z.number().describe('min Z (inclusive)'),
+    x2: z.number().describe('max X (inclusive)'),
+    z2: z.number().describe('max Z (inclusive)'),
+    fromY: z.number().optional().describe('lowest Y to scan (default: bot Y - 6)'),
+    toY: z.number().optional().describe('highest Y to scan (default: bot Y + 8)'),
+  },
+  async ({ x1, z1, x2, z2, fromY, toY }) => {
+    const bot = botManager.getBot();
+    markToolCall();
+    if (!bot) return { content: [{ type: 'text', text: 'Bot is not connected.' }], isError: true };
+    const ax = Math.min(x1, x2), bx = Math.max(x1, x2), az = Math.min(z1, z2), bz = Math.max(z1, z2);
+    if (bx - ax > 23 || bz - az > 23) {
+      return { content: [{ type: 'text', text: 'Area too large (max 24x24).' }], isError: true };
+    }
+    const by = Math.floor(bot.entity.position.y);
+    const lo = fromY ?? by - 6, hi = toY ?? by + 8;
+    const rows: string[] = [];
+    for (let zz = az; zz <= bz; zz++) {
+      const cells: string[] = [];
+      for (let xx = ax; xx <= bx; xx++) {
+        let found = '·';
+        for (let yy = hi; yy >= lo; yy--) {
+          const b: any = bot.blockAt(new Vec3(xx, yy, zz));
+          if (isSolidCell(b)) { found = `${yy}:${b.name}`; break; }
+        }
+        cells.push(found);
+      }
+      rows.push(`z=${zz} | ` + cells.join(' | '));
+    }
+    return { content: [{ type: 'text', text: `top solid block per column, x from ${ax} to ${bx}:\n` + rows.join('\n') }] };
+  }
+);
+
+server.tool(
+  'creative_give',
+  'Creative mode only: instantly put items into the hotbar (index 0-8). Slots not given are appended in order. Count defaults to 64.',
+  {
+    items: z.array(z.object({
+      name: z.string().describe('item id, e.g. "oak_planks"'),
+      count: z.number().optional().describe('stack size (default 64, capped by max stack)'),
+      slot: z.number().optional().describe('hotbar index 0-8; omit to append'),
+    })),
+  },
+  async ({ items }) => {
+    const bot: any = botManager.getBot();
+    markToolCall();
+    if (!bot) return { content: [{ type: 'text', text: 'Bot is not connected.' }], isError: true };
+    if (bot.game.gameMode !== 'creative') {
+      return { content: [{ type: 'text', text: `creative_give needs creative mode (current: ${bot.game.gameMode}).` }], isError: true };
+    }
+    const Item = require('prismarine-item')(bot.registry);
+    const results: any[] = [];
+    let nextSlot = 0;
+    for (const it of items) {
+      const def = bot.registry.itemsByName[it.name];
+      if (!def) { results.push({ name: it.name, ok: false, error: 'unknown item id' }); continue; }
+      let idx = it.slot ?? nextSlot;
+      if (it.slot === undefined) {
+        while (idx <= 8 && bot.inventory.slots[HOTBAR_START + idx]) idx++;
+      }
+      if (idx < 0 || idx > 8) { results.push({ name: it.name, ok: false, error: 'no free hotbar slot' }); continue; }
+      nextSlot = Math.max(nextSlot, idx + 1);
+      const count = Math.max(1, Math.min(it.count ?? 64, def.stackSize || 64));
+      try {
+        await bot.creative.setInventorySlot(HOTBAR_START + idx, new Item(def.id, count, 0));
+        const got = bot.inventory.slots[HOTBAR_START + idx];
+        results.push({ name: it.name, slot: idx, ok: !!got && got.name === it.name, count: got ? got.count : 0 });
+      } catch (e: any) {
+        results.push({ name: it.name, slot: idx, ok: false, error: String((e && e.message) || e) });
+      }
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(results) }] };
+  }
+);
+
+server.tool(
+  'creative_place',
+  'Creative mode only: place blocks one by one in the given order. The bot flies to a valid spot for each placement (needs the block in the hotbar — use creative_give first). Returns per-block results and failures.',
+  {
+    blocks: z.array(z.object({
+      x: z.number(),
+      y: z.number(),
+      z: z.number(),
+      block: z.string().describe('block id, e.g. "oak_planks"'),
+    })).describe('blocks in placement order (max 80 per call)'),
+    stopOnError: z.boolean().optional().describe('stop at first failure (default false)'),
+  },
+  async ({ blocks, stopOnError }) => {
+    const bot: any = botManager.getBot();
+    markToolCall();
+    if (!bot) return { content: [{ type: 'text', text: 'Bot is not connected.' }], isError: true };
+    if (bot.game.gameMode !== 'creative') {
+      return { content: [{ type: 'text', text: `creative_place needs creative mode (current: ${bot.game.gameMode}).` }], isError: true };
+    }
+    if (blocks.length > 80) {
+      return { content: [{ type: 'text', text: 'Too many blocks in one call (max 80).' }], isError: true };
+    }
+    const results: any[] = [];
+    let placed = 0, skipped = 0, failed = 0;
+    const refCandidates: { off: Vec3; face: Vec3 }[] = [
+      { off: new Vec3(0, -1, 0), face: new Vec3(0, 1, 0) },
+      { off: new Vec3(-1, 0, 0), face: new Vec3(1, 0, 0) },
+      { off: new Vec3(1, 0, 0), face: new Vec3(-1, 0, 0) },
+      { off: new Vec3(0, 0, -1), face: new Vec3(0, 0, 1) },
+      { off: new Vec3(0, 0, 1), face: new Vec3(0, 0, -1) },
+      { off: new Vec3(0, 1, 0), face: new Vec3(0, -1, 0) },
+    ];
+
+    const hotbarSlotOf = (name: string): number => {
+      for (let i = 0; i < 9; i++) {
+        const it = bot.inventory.slots[HOTBAR_START + i];
+        if (it && it.name === name) return i;
+      }
+      return -1;
+    };
+
+    // A (ref, face) the bot can click right now from its CURRENT position (no movement, cheap).
+    const placementFromHere = (T: Vec3): { refPos: Vec3; face: Vec3; refBlock: any; F: Vec3 } | null => {
+      const feet: Vec3 = bot.entity.position;
+      if (bodyOverlapsCell(feet, T)) return null;
+      const eye: Vec3 = feet.offset(0, 1.62, 0);
+      for (const c of refCandidates) {
+        const refPos = T.plus(c.off);
+        const rb: any = bot.blockAt(refPos);
+        if (!isSolidCell(rb)) continue;
+        const F = refPos.offset(0.5 + c.face.x * 0.5, 0.5 + c.face.y * 0.5, 0.5 + c.face.z * 0.5);
+        if (eye.distanceTo(F) > 4.4) continue;
+        const hit = raycastVoxel(bot, eye, F, 4.6);
+        if (hit && hit.pos.equals(refPos)) return { refPos, face: c.face, refBlock: rb, F };
+      }
+      return null;
+    };
+
+    // Full view search for one target (the returned eye may be somewhere else; caller flies there).
+    const viewFor = (T: Vec3): Vec3 | null => {
+      for (const c of refCandidates) {
+        const refPos = T.plus(c.off);
+        const rb: any = bot.blockAt(refPos);
+        if (!isSolidCell(rb)) continue;
+        const eye = findView(bot, rb, c.face);
+        if (eye) return eye;
+      }
+      return null;
+    };
+
+    let lastSlot = -1;
+    const placeOne = async (b: any, pl: { refBlock: any; face: Vec3; F: Vec3 }): Promise<boolean> => {
+      const T = new Vec3(b.x, b.y, b.z);
+      const slotIdx = hotbarSlotOf(b.block);
+      if (slotIdx < 0) return false;
+      if (slotIdx !== lastSlot) {
+        bot.setQuickBarSlot(slotIdx);
+        lastSlot = slotIdx;
+        await sleepMs(25);
+      }
+      await bot.lookAt(pl.F, true);
+      await bot.placeBlock(pl.refBlock, pl.face);
+      const now: any = bot.blockAt(T);
+      return !!now && now.name === b.block;
+    };
+
+    const pending: any[] = [];
+    for (const b of blocks) {
+      const T = new Vec3(b.x, b.y, b.z);
+      const cur: any = bot.blockAt(T);
+      if (cur && cur.name === b.block) { skipped++; results.push({ ...b, status: 'already' }); continue; }
+      if (!isAirLike(cur)) { failed++; results.push({ ...b, status: 'fail', reason: `target occupied by ${cur ? cur.name : '?'}` }); continue; }
+      if (hotbarSlotOf(b.block) < 0) { failed++; results.push({ ...b, status: 'fail', reason: `not in hotbar: ${b.block}` }); continue; }
+      pending.push(b);
+    }
+
+    // Batch loop: at each hover spot, place EVERYTHING reachable without moving;
+    // only fly when nothing more is reachable from the current spot.
+    const rejectedHere = new Set<string>();
+    let guard = 0;
+    try {
+      while (pending.length && guard < 4000) {
+        guard++;
+        markToolCall();
+        let placedHere = 0;
+        for (let i = 0; i < pending.length; ) {
+          const b = pending[i];
+          const key = `${b.x},${b.y},${b.z}`;
+          const T = new Vec3(b.x, b.y, b.z);
+          const cur: any = bot.blockAt(T);
+          if (cur && cur.name === b.block) { pending.splice(i, 1); skipped++; results.push({ ...b, status: 'already' }); continue; }
+          if (!isAirLike(cur)) { pending.splice(i, 1); failed++; results.push({ ...b, status: 'fail', reason: `target occupied by ${cur ? cur.name : '?'}` }); continue; }
+          if (rejectedHere.has(key)) { i++; continue; }
+          const pl = placementFromHere(T);
+          if (!pl) { i++; continue; }
+          try {
+            if (await placeOne(b, pl)) { pending.splice(i, 1); placed++; placedHere++; results.push({ ...b, status: 'ok' }); }
+            else { rejectedHere.add(key); i++; }
+          } catch {
+            rejectedHere.add(key);
+            i++;
+          }
+        }
+        if (!pending.length) break;
+        if (placedHere > 0) continue;
+
+        // Nothing reachable from here: fly to a view for the first pending block, place it, repeat.
+        const b = pending[0];
+        const T = new Vec3(b.x, b.y, b.z);
+        const eye = viewFor(T);
+        if (!eye) { pending.shift(); failed++; results.push({ ...b, status: 'fail', reason: 'no clear line of sight / no solid support' }); continue; }
+        await flyCreative(bot, eye.offset(0, -1.62, 0));
+        rejectedHere.clear();
+        const eyeNow: Vec3 = bot.entity.position.offset(0, 1.62, 0);
+        const pl = placementFromHere(T);
+        if (!pl) {
+          pending.shift(); failed++;
+          results.push({ ...b, status: 'fail', reason: `line of sight lost after moving (pos=${eyeNow.x.toFixed(1)},${eyeNow.y.toFixed(1)},${eyeNow.z.toFixed(1)})` });
+          continue;
+        }
+        try {
+          const ok = await placeOne(b, pl);
+          pending.shift();
+          if (ok) { placed++; results.push({ ...b, status: 'ok' }); }
+          else { const now: any = bot.blockAt(T); failed++; results.push({ ...b, status: 'fail', reason: `server placed ${now ? now.name : '?'} instead` }); }
+        } catch (e: any) {
+          pending.shift(); failed++;
+          results.push({ ...b, status: 'fail', reason: String((e && e.message) || e).slice(0, 160) });
+        }
+      }
+      for (const b of pending) { failed++; results.push({ ...b, status: 'fail', reason: 'not reachable' }); }
+    } finally {
+      try { bot.creative.stopFlying(); bot.physics.gravity = normalGravitySafe; } catch { /* ignore */ }
+    }
+    const summary = { placed, skipped, failed, pos: { x: Math.round(bot.entity.position.x), y: Math.round(bot.entity.position.y), z: Math.round(bot.entity.position.z) }, results };
+    return { content: [{ type: 'text', text: JSON.stringify(summary) }] };
+  }
+);
+const normalGravitySafe = 0.08;
+
+// ============================================================================
+// SWARM & WALKABILITY TOOLS (pure-player multi-bot orchestration)
+// ============================================================================
+registerSwarmTools(server, botManager, markToolCall);
 
 // ============================================================================
 // RESOURCE - Current State Resource
